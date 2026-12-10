@@ -1,0 +1,277 @@
+import sqlite3
+from datetime import date
+import tkinter as tk
+from tkinter import ttk, messagebox, simpledialog
+
+
+
+
+class Database:
+    def __init__(self, path='monopoly.db'):
+        self.db = sqlite3.connect(path)
+        self.db.execute('PRAGMA foreign_keys = ON')
+        self.db.create_function('fold', 1, str.casefold)
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS players (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+                balance INTEGER NOT NULL DEFAULT 1500 CHECK(balance >= 0));
+            CREATE TABLE IF NOT EXISTS properties (
+                id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE,
+                price INTEGER NOT NULL, rent INTEGER NOT NULL,
+                owner_id INTEGER REFERENCES players(id));
+            CREATE TABLE IF NOT EXISTS transactions (
+                id INTEGER PRIMARY KEY,
+                player_id INTEGER NOT NULL REFERENCES players(id),
+                property_id INTEGER NOT NULL REFERENCES properties(id),
+                amount INTEGER NOT NULL,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        ''')
+        self.db.executemany('''INSERT OR IGNORE INTO properties
+            (name, price, rent) VALUES (?, ?, ?)''',
+            [('Парк', 200, 25), ('Вокзал', 300, 50), ('Площа', 400, 70)])
+        self.db.commit()
+
+
+    def query(self, sql, args=()):
+        return self.db.execute(sql, args).fetchall()
+
+
+    def players(self):
+        return self.query('''SELECT u.id, u.name, u.balance,
+            COALESCE(SUM(p.price), 0), u.balance + COALESCE(SUM(p.price), 0)
+            FROM players u LEFT JOIN properties p ON p.owner_id = u.id
+            GROUP BY u.id, u.name, u.balance ORDER BY u.id''')
+
+
+    def properties(self, name='', maximum=None, available=False,
+                   owner=None, sort='price'):
+        sql = '''SELECT p.id, p.name, p.price, p.rent,
+            COALESCE(u.name, 'Вільна') FROM properties p
+            LEFT JOIN players u ON p.owner_id = u.id WHERE 1=1'''
+        args = []
+        if name.startswith('#'):
+            sql += ' AND p.id = ?'
+            args.append(int(name[1:]))
+        elif name:
+            sql += ' AND instr(fold(p.name), ?) > 0'
+            args.append(name.casefold())
+        if maximum is not None:
+            sql += ' AND p.price <= ?'
+            args.append(maximum)
+        if available:
+            sql += ' AND p.owner_id IS NULL'
+        if owner is not None:
+            sql += ' AND p.owner_id = ?'
+            args.append(owner)
+        if sort not in ('name', 'price', 'rent', 'id'):
+            sort = 'id'
+        return self.query(sql + ' ORDER BY p.' + sort, args)
+
+
+    def buy(self, player, prop):
+        if self.db.in_transaction:
+            raise ValueError('Спочатку збережіть або скасуйте зміни!')
+        with self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            items = self.query('SELECT price, owner_id FROM properties WHERE id=?', (prop,))
+            users = self.query('SELECT balance FROM players WHERE id=?', (player,))
+            if not items or not users:
+                raise ValueError('Запис не знайдено')
+            price, owner = items[0]
+            if owner is not None:
+                raise ValueError('Нерухомість уже має власника')
+            if users[0][0] < price:
+                raise ValueError('Недостатньо коштів')
+            self.db.execute('UPDATE players SET balance=balance-? WHERE id=?', (price, player))
+            self.db.execute('UPDATE properties SET owner_id=? WHERE id=?', (player, prop))
+            self.db.execute('''INSERT INTO transactions(player_id, property_id, amount)
+                VALUES (?, ?, ?)''', (player, prop, price))
+
+
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        self.data = Database()
+        root.title('Інформаційна система «Монополія»')
+        root.geometry('900x720')
+        self.players = self.table('Гравці', ('ID', 'Ім’я', 'Баланс', 'Майно', 'Капітал'))
+        bar = ttk.Frame(root)
+        bar.pack(fill='x')
+        for label, action in [('Додати', self.add), ('Редагувати', self.edit),
+                              ('Видалити', self.delete), ('Зберегти', self.save),
+                              ('Скасувати', self.cancel)]:
+            ttk.Button(bar, text=label, command=action).pack(side='left', padx=2)
+        self.props = self.table('Нерухомість', ('ID', 'Назва', 'Ціна', 'Оренда', 'Власник'))
+        bar = ttk.Frame(root)
+        bar.pack(fill='x')
+        self.search = tk.StringVar()
+        self.maximum = tk.StringVar()
+        self.available = tk.BooleanVar()
+        self.owned = tk.BooleanVar()
+        self.sort = tk.StringVar(value='price')
+        ttk.Label(bar, text='Назва / #ID:').pack(side='left')
+        ttk.Entry(bar, textvariable=self.search, width=13).pack(side='left')
+        ttk.Label(bar, text='Ціна до:').pack(side='left')
+        ttk.Entry(bar, textvariable=self.maximum, width=7).pack(side='left')
+        ttk.Checkbutton(bar, text='Вільні', variable=self.available).pack(side='left')
+        ttk.Checkbutton(bar, text='Майно гравця', variable=self.owned).pack(side='left')
+        ttk.Combobox(bar, textvariable=self.sort, values=('id', 'name', 'price', 'rent'),
+                     state='readonly', width=7).pack(side='left')
+        ttk.Button(bar, text='Застосувати', command=self.refresh_properties).pack(side='left')
+        ttk.Button(root, text='Купити вибрану нерухомість', command=self.buy).pack(pady=4)
+        self.history = self.table('Журнал операцій', ('ID', 'Гравець', 'Майно', 'Сума', 'Дата'))
+        bar = ttk.Frame(root)
+        bar.pack(pady=4)
+        self.date_from = tk.StringVar()
+        self.date_to = tk.StringVar()
+        ttk.Label(bar, text='Дата від (РРРР-ММ-ДД):').pack(side='left')
+        ttk.Entry(bar, textvariable=self.date_from, width=12).pack(side='left')
+        ttk.Label(bar, text='до:').pack(side='left')
+        ttk.Entry(bar, textvariable=self.date_to, width=12).pack(side='left')
+        ttk.Button(bar, text='Фільтрувати журнал', command=self.refresh_history).pack(side='left')
+        ttk.Button(bar, text='Статистика', command=self.statistics).pack(side='left')
+        root.protocol('WM_DELETE_WINDOW', self.close)
+        self.refresh()
+
+
+    def table(self, title, columns):
+        ttk.Label(self.root, text=title).pack(pady=(6, 0))
+        tree = ttk.Treeview(self.root, columns=columns, show='headings', height=5,
+                            selectmode='browse')
+        for c in columns:
+            tree.heading(c, text=c)
+            tree.column(c, width=165, anchor='center')
+        tree.pack(fill='x', padx=8)
+        return tree
+
+
+    @staticmethod
+    def fill(tree, rows):
+        tree.delete(*tree.get_children())
+        for row in rows:
+            tree.insert('', 'end', values=row)
+
+
+    @staticmethod
+    def selected(tree):
+        if not tree.selection():
+            raise ValueError('Виберіть запис у таблиці')
+        return int(tree.item(tree.selection()[0], 'values')[0])
+
+
+    def run(self, action):
+        try:
+            action()
+        except (ValueError, sqlite3.Error) as e:
+            messagebox.showerror('Помилка', str(e))
+
+
+    def refresh(self):
+        self.fill(self.players, self.data.players())
+        self.refresh_properties()
+        self.refresh_history()
+
+
+    def refresh_history(self):
+        def action():
+            sql = '''SELECT t.id, u.name, p.name, t.amount, t.created_at
+                FROM transactions t JOIN players u ON t.player_id=u.id
+                JOIN properties p ON t.property_id=p.id WHERE 1=1'''
+            args = []
+            if self.date_from.get():
+                sql += ' AND date(t.created_at) >= ?'
+                args.append(date.fromisoformat(self.date_from.get()).isoformat())
+            if self.date_to.get():
+                sql += ' AND date(t.created_at) <= ?'
+                args.append(date.fromisoformat(self.date_to.get()).isoformat())
+            self.fill(self.history, self.data.query(sql + ' ORDER BY t.id DESC', args))
+        self.run(action)
+
+
+    def refresh_properties(self):
+        def action():
+            owner = self.selected(self.players) if self.owned.get() else None
+            maximum = int(self.maximum.get()) if self.maximum.get() else None
+            self.fill(self.props, self.data.properties(self.search.get(), maximum,
+                      self.available.get(), owner, self.sort.get()))
+        self.run(action)
+
+
+    def add(self):
+        name = simpledialog.askstring('Гравець', 'Введіть ім’я:')
+        if name and name.strip():
+            self.run(lambda: self.change('INSERT INTO players(name) VALUES (?)', (name.strip(),)))
+
+
+    def edit(self):
+        def action():
+            i = self.selected(self.players)
+            name = simpledialog.askstring('Редагування', 'Нове ім’я:')
+            if name and name.strip():
+                self.change('UPDATE players SET name=? WHERE id=?', (name.strip(), i))
+        self.run(action)
+
+
+    def delete(self):
+        def action():
+            i = self.selected(self.players)
+            if messagebox.askyesno('Видалення', 'Видалити гравця?'):
+                self.change('DELETE FROM players WHERE id=?', (i,))
+        self.run(action)
+
+
+    def change(self, sql, args):
+        self.data.db.execute(sql, args)
+        self.owned.set(False)
+        self.refresh()
+
+
+    def save(self):
+        self.data.db.commit()
+        messagebox.showinfo('Збереження', 'Зміни збережено')
+
+
+    def cancel(self):
+        self.data.db.rollback()
+        self.owned.set(False)
+        self.refresh()
+
+
+    def buy(self):
+        def action():
+            self.data.buy(self.selected(self.players), self.selected(self.props))
+            self.owned.set(False)
+            self.refresh()
+            messagebox.showinfo('Купівля', 'Нерухомість придбано!')
+        self.run(action)
+
+
+    def statistics(self):
+        count, avg, low, high, total = self.data.query('''SELECT COUNT(*), AVG(price),
+            MIN(price), MAX(price), SUM(price) FROM properties''')[0]
+        expenses = self.data.query('''SELECT u.name, SUM(t.amount) FROM transactions t
+            JOIN players u ON t.player_id=u.id GROUP BY u.id, u.name''')
+        report = '\n'.join(f'{name}: {amount}' for name, amount in expenses)
+        messagebox.showinfo('Статистика', f'Об’єктів: {count}\nСередня ціна: {avg or 0:.2f}'
+                            f'\nМінімум: {low}\nМаксимум: {high}\nЗагальна вартість: {total}'
+                            f'\n\nВитрати гравців:\n{report or "Немає операцій"}')
+
+
+    def close(self):
+        if self.data.db.in_transaction:
+            answer = messagebox.askyesnocancel('Вихід', 'Зберегти зміни?')
+            if answer is None:
+                return
+            self.data.db.commit() if answer else self.data.db.rollback()
+        self.data.db.close()
+        self.root.destroy()
+
+
+
+
+if __name__ == '__main__':
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
